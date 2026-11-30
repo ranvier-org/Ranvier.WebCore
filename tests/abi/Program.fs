@@ -305,9 +305,12 @@ let main _ =
     use guarded = button.Listen("guarded", false, record "guarded")
     let offThread = ref (0, 0)
 
+    let mutable managedRemoveRejected = false
     let guardWorker =
         Thread(fun () ->
             let mutable prevented = 0
+            try (guarded :> IDisposable).Dispose()
+            with error -> managedRemoveRejected <- error.Message = $"listener_remove returned {WrongThread}"
             let removeStatus = rv_listener_remove guarded.Handle
 
             let dispatchStatus =
@@ -319,6 +322,10 @@ let main _ =
     guardWorker.Join()
     button.Dispatch("guarded", true, true) |> ignore
     let guardedLog = take ()
+    require managedRemoveRejected "wrong-thread managed listener removal rejected"
+    (guarded :> IDisposable).Dispose()
+    button.Dispatch("guarded", true, true) |> ignore
+    require (List.isEmpty (take ())) "owner-thread retry removed listener"
 
     let greenPixels =
         seq { 0..4 .. frame2.Length - 4 }

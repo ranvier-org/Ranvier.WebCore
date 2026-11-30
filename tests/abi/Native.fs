@@ -7083,6 +7083,8 @@ let utf8Length (value: string) =
     else
         Text.Encoding.UTF8.GetByteCount value
 
+let private byteLength (bytes: byte[]) = if isNull bytes then -1 else bytes.Length
+
 let check (operation: string) (status: int) =
     if status <> 0 then
         failwith $"{operation} returned {status}"
@@ -7115,9 +7117,13 @@ type Event(handle: nativeint) =
     /// <summary>An <c>RV_EVENT_STRING_*</c> value of the event, or None when its interface has none.</summary>
     member _.String(property: int) =
         let length = [| 0 |]
-        let buffer = Array.zeroCreate<byte> 256
+        let mutable buffer = Array.zeroCreate<byte> 256
+        let mutable status = rv_event_string (handle, property, buffer, buffer.Length, length)
+        if status = BufferTooSmall then
+            buffer <- Array.zeroCreate length[0]
+            status <- rv_event_string (handle, property, buffer, buffer.Length, length)
 
-        match rv_event_string (handle, property, buffer, buffer.Length, length) with
+        match status with
         | 0 when length[0] >= 0 -> Some(Text.Encoding.UTF8.GetString(buffer, 0, length[0]))
         | _ -> None
 
@@ -7136,18 +7142,18 @@ let private invokeHandler (context: nativeint) (event: nativeint) =
 let private callback = EventCallback invokeHandler
 let private callbackPointer = Marshal.GetFunctionPointerForDelegate<_> callback
 
-/// Runs a dispatching ABI call. Handler exceptions are rethrown after the native dispatch returns, as one
-/// AggregateException.
-let private dispatching (operation: string) (call: unit -> int) =
-    let start = handlerFailures.Count
-    let status = call ()
+let private raiseHandlerFailures operation start =
     let raised = handlerFailures.GetRange(start, handlerFailures.Count - start)
     handlerFailures.RemoveRange(start, raised.Count)
+    raise (AggregateException($"{operation}: {raised.Count} event handler(s) failed", raised))
 
-    if status = ListenerFailed then
-        raise (AggregateException($"{operation}: {raised.Count} event handler(s) failed", raised))
-
-    check operation status
+/// Rethrows failures from this dispatch after native code returns. Nested calls drain only their own handlers.
+let inline private dispatching operation call =
+    let start = handlerFailures.Count
+    let status = call ()
+    if handlerFailures.Count <> start || status = ListenerFailed then
+        raiseHandlerFailures operation start
+    status
 
 /// A registered native event listener. Dispose unregisters it and frees the handler's GC handle.
 type Listener(handle: nativeint, context: GCHandle) =
@@ -7158,9 +7164,8 @@ type Listener(handle: nativeint, context: GCHandle) =
     interface IDisposable with
         member _.Dispose() =
             if not removed then
-                removed <- true
-
                 rv_listener_remove handle |> check "listener_remove"
+                removed <- true
 
                 context.Free()
 
@@ -7170,28 +7175,40 @@ type Node(handle: nativeint) =
         if handle = 0n then
             failwith "native node creation returned NULL"
 
-    member _.Handle = handle
+    let ownerThread = Environment.CurrentManagedThreadId
+    let mutable disposed = false
+    let ensureOwner () =
+        if Environment.CurrentManagedThreadId <> ownerThread then
+            invalidOp "Node belongs to another thread"
+
+    member _.Handle =
+        if disposed then raise (ObjectDisposedException("Node"))
+        handle
 
     member this.Append(child: Node) =
-        rv_node_append_child (handle, child.Handle) |> check "append_child"
+        rv_node_append_child (this.Handle, child.Handle) |> check "append_child"
 
-    member _.SetText(text: string) =
-        rv_node_set_text_content (handle, utf8 text, utf8Length text)
+    member this.SetText(text: string) =
+        let bytes = utf8 text
+        rv_node_set_text_content (this.Handle, bytes, byteLength bytes)
         |> check "set_text_content"
 
-    member _.SetAttribute(name: string, value: string) =
-        rv_element_set_attribute (handle, name, utf8 value, utf8Length value)
+    member this.SetAttribute(name: string, value: string) =
+        let bytes = utf8 value
+        rv_element_set_attribute (this.Handle, name, bytes, byteLength bytes)
         |> check "set_attribute"
 
     /// Registers a handler that runs synchronously on the host thread for each matching event.
-    member _.Listen(eventType: string, capture: bool, handler: Event -> unit) =
+    member this.Listen(eventType: string, capture: bool, handler: Event -> unit) =
+        let bytes = utf8 eventType
+        let target = this.Handle
         let context = GCHandle.Alloc handler
 
         let listener =
             rv_node_add_event_listener (
-                handle,
-                utf8 eventType,
-                utf8Length eventType,
+                target,
+                bytes,
+                byteLength bytes,
                 (if capture then 1 else 0),
                 callbackPointer,
                 GCHandle.ToIntPtr context
@@ -7204,37 +7221,43 @@ type Node(handle: nativeint) =
         new Listener(listener, context)
 
     /// Dispatches an untrusted event and returns whether a handler cancelled it.
-    member _.Dispatch(eventType: string, bubbles: bool, cancelable: bool) =
+    member this.Dispatch(eventType: string, bubbles: bool, cancelable: bool) =
+        let bytes = utf8 eventType
         let defaultPrevented = ref 0
 
         dispatching "dispatch_event" (fun () ->
             rv_node_dispatch_event (
-                handle,
-                utf8 eventType,
-                utf8Length eventType,
+                this.Handle,
+                bytes,
+                byteLength bytes,
                 (if bubbles then 1 else 0),
                 (if cancelable then 1 else 0),
                 &defaultPrevented.contents
             ))
+        |> check "dispatch_event"
 
         defaultPrevented.Value = 1
 
-    member _.Click() =
-        dispatching "element_click" (fun () -> rv_element_click handle)
+    member this.Click() =
+        dispatching "element_click" (fun () -> rv_element_click this.Handle) |> check "element_click"
 
-    member _.Checked =
-        match rv_input_checked handle with
+    member this.Checked =
+        match rv_input_checked this.Handle with
         | 1 -> true
         | 0 -> false
         | status -> failwith $"input_checked returned {status}"
 
     /// <summary>The value of an <c>input</c>, <c>textarea</c>, <c>select</c> or <c>option</c>.</summary>
-    member _.Value =
+    member this.Value =
         readString "node_get_string" (fun buffer capacity length ->
-            rv_node_get_string (handle, 6, buffer, capacity, length))
+            rv_node_get_string (this.Handle, 6, buffer, capacity, length))
 
     interface IDisposable with
-        member _.Dispose() = rv_node_release handle
+        member _.Dispose() =
+            ensureOwner ()
+            if not disposed then
+                disposed <- true
+                rv_node_release handle
 
 /// The <c>RV_MOUSE_*</c>, <c>RV_KEY_*</c>, <c>RV_NUMBER_*</c> and <c>RV_EVENT_STRING_*</c> values of the header.
 module Input =
@@ -7261,48 +7284,72 @@ type Host(width: int, height: int) =
     let mutable width = width
     let mutable height = height
 
-    member _.Handle = handle
-    member _.Width = width
-    member _.Height = height
+    let mutable frameFailure: Runtime.ExceptionServices.ExceptionDispatchInfo = null
+    let checkFrame () =
+        if not (isNull frameFailure) then
+            let error = frameFailure
+            frameFailure <- null
+            error.Throw()
 
-    member _.Resize(newWidth: int, newHeight: int) =
-        rv_host_resize (handle, newWidth, newHeight) |> check "host_resize"
+    let ownerThread = Environment.CurrentManagedThreadId
+    let mutable disposed = false
+    let ensureOwner () =
+        if Environment.CurrentManagedThreadId <> ownerThread then
+            invalidOp "Host belongs to another thread"
+
+    member _.Handle =
+        if disposed then raise (ObjectDisposedException("Host"))
+        checkFrame ()
+        handle
+    member this.Width =
+        this.Handle |> ignore
+        width
+    member this.Height =
+        this.Handle |> ignore
+        height
+
+    member this.Resize(newWidth: int, newHeight: int) =
+        rv_host_resize (this.Handle, newWidth, newHeight) |> check "host_resize"
 
         width <- newWidth
         height <- newHeight
 
-    member _.SetDeviceScale(scale: float32) =
-        rv_host_set_device_scale (handle, scale) |> check "host_set_device_scale"
+    member this.SetDeviceScale(scale: float32) =
+        rv_host_set_device_scale (this.Handle, scale) |> check "host_set_device_scale"
 
     /// The size in device pixels of the image <c>Paint</c> returns.
-    member _.PaintSize =
+    member this.PaintSize =
         let mutable w = 0
         let mutable h = 0
 
-        rv_host_paint_size (handle, &w, &h) |> check "host_paint_size"
+        rv_host_paint_size (this.Handle, &w, &h) |> check "host_paint_size"
 
         w, h
 
     /// Native mouse input; returns whether the page or WebCore handled it.
-    member _.Mouse(action: int, x: int, y: int, button: int, clickCount: int, modifiers: int) =
-        let status = rv_host_mouse (handle, action, x, y, button, clickCount, modifiers)
+    member this.Mouse(action: int, x: int, y: int, button: int, clickCount: int, modifiers: int) =
+        let status =
+            dispatching "host_mouse" (fun () ->
+                rv_host_mouse (this.Handle, action, x, y, button, clickCount, modifiers))
 
         if status < 0 then
             failwith $"host_mouse returned {status}"
 
         status = 1
 
-    member _.Wheel(x: int, y: int, deltaX: float32, deltaY: float32) =
-        let status = rv_host_wheel (handle, x, y, deltaX, deltaY, 0)
+    member this.Wheel(x: int, y: int, deltaX: float32, deltaY: float32) =
+        let status = dispatching "host_wheel" (fun () -> rv_host_wheel (this.Handle, x, y, deltaX, deltaY, 0))
 
         if status < 0 then
             failwith $"host_wheel returned {status}"
 
         status = 1
 
-    member _.Key(action: int, key: string, code: string, text: string, modifiers: int) =
+    member this.Key(action: int, key: string, code: string, text: string, modifiers: int) =
+        let bytes = utf8 text
         let status =
-            rv_host_key (handle, action, key, code, utf8 text, utf8Length text, modifiers, 0)
+            dispatching "host_key" (fun () ->
+                rv_host_key (this.Handle, action, key, code, bytes, byteLength bytes, modifiers, 0))
 
         if status < 0 then
             failwith $"host_key returned {status}"
@@ -7317,97 +7364,115 @@ type Host(width: int, height: int) =
 
         this.Key(Input.KeyUp, key, code, null, 0) |> ignore
 
-    member _.SetFocused(focused: bool) =
-        rv_host_set_focused (handle, (if focused then 1 else 0))
+    member this.SetFocused(focused: bool) =
+        rv_host_set_focused (this.Handle, (if focused then 1 else 0))
         |> check "host_set_focused"
 
     /// Calls <c>requested</c> when the page wants a frame; it must not call the ABI.
-    member _.OnFrame(requested: unit -> unit) =
-        let callback = FrameCallback(fun _ -> requested ())
-
-        rv_host_set_frame_callback (handle, Marshal.GetFunctionPointerForDelegate<_> callback, 0n)
-        |> check "host_set_frame_callback"
-
+    /// A callback failure is rethrown after registration or when the host next checks for a frame failure.
+    member this.OnFrame(requested: unit -> unit) =
+        ensureOwner ()
+        let target = this.Handle
+        let previous = frameCallback
+        let callback =
+            FrameCallback(fun _ ->
+                try requested ()
+                with error ->
+                    if isNull frameFailure then
+                        frameFailure <- Runtime.ExceptionServices.ExceptionDispatchInfo.Capture error)
+        let pointer = Marshal.GetFunctionPointerForDelegate<_> callback
         frameCallback <- callback
+        let status = rv_host_set_frame_callback (target, pointer, 0n)
+        if status <> 0 then
+            frameCallback <- previous
+            check "host_set_frame_callback" status
+        checkFrame ()
 
-    member _.Update() =
-        rv_host_update handle |> check "host_update"
+    member this.Update() =
+        rv_host_update this.Handle |> check "host_update"
+        checkFrame ()
 
     /// The viewport area invalidated since the last paint, as x, y, width and height, or None.
-    member _.DirtyRect =
+    member this.DirtyRect =
         let mutable x = 0
         let mutable y = 0
         let mutable w = 0
         let mutable h = 0
 
-        match rv_host_dirty_rect (handle, &x, &y, &w, &h) with
+        match rv_host_dirty_rect (this.Handle, &x, &y, &w, &h) with
         | 1 -> Some(x, y, w, h)
         | 0 -> None
         | status -> failwith $"host_dirty_rect returned {status}"
 
-    member _.ActiveElement() =
-        match rv_document_active_element handle with
+    member this.ActiveElement() =
+        match rv_document_active_element this.Handle with
         | 0n -> None
         | element -> Some(new Node(element))
 
-    member _.GetElementById(id: string) =
-        new Node(rv_document_get_element_by_id (handle, utf8 id, utf8Length id))
+    member this.GetElementById(id: string) =
+        let bytes = utf8 id
+        new Node(rv_document_get_element_by_id (this.Handle, bytes, byteLength bytes))
 
     /// <summary>The <c>RV_CURSOR_*</c> value for the mouse's position.</summary>
-    member _.Cursor = rv_host_cursor handle
+    member this.Cursor = rv_host_cursor this.Handle
 
-    member _.ScrollPosition =
+    member this.ScrollPosition =
         let mutable x = 0
         let mutable y = 0
 
-        rv_host_scroll_position (handle, &x, &y) |> check "host_scroll_position"
+        rv_host_scroll_position (this.Handle, &x, &y) |> check "host_scroll_position"
 
         x, y
 
-    member _.ScrollTo(x: int, y: int) =
-        rv_host_scroll_to (handle, x, y) |> check "host_scroll_to"
+    member this.ScrollTo(x: int, y: int) =
+        rv_host_scroll_to (this.Handle, x, y) |> check "host_scroll_to"
 
-    member _.ImeSetComposition(text: string, selectionStart: int, selectionEnd: int) =
-        rv_host_ime_set_composition (handle, utf8 text, utf8Length text, selectionStart, selectionEnd)
+    member this.ImeSetComposition(text: string, selectionStart: int, selectionEnd: int) =
+        let bytes = utf8 text
+        rv_host_ime_set_composition (this.Handle, bytes, byteLength bytes, selectionStart, selectionEnd)
         |> check "host_ime_set_composition"
 
-    member _.ImeCommit(text: string) =
-        rv_host_ime_commit (handle, utf8 text, utf8Length text)
+    member this.ImeCommit(text: string) =
+        let bytes = utf8 text
+        rv_host_ime_commit (this.Handle, bytes, byteLength bytes)
         |> check "host_ime_commit"
 
-    member _.ImeCancel() =
-        rv_host_ime_cancel handle |> check "host_ime_cancel"
+    member this.ImeCancel() =
+        rv_host_ime_cancel this.Handle |> check "host_ime_cancel"
 
     /// The composition's or caret's bounds as x, y, width and height, or None.
-    member _.ImeRect =
+    member this.ImeRect =
         let mutable x = 0
         let mutable y = 0
         let mutable w = 0
         let mutable h = 0
 
-        match rv_host_ime_rect (handle, &x, &y, &w, &h) with
+        match rv_host_ime_rect (this.Handle, &x, &y, &w, &h) with
         | 1 -> Some(x, y, w, h)
         | 0 -> None
         | status -> failwith $"host_ime_rect returned {status}"
 
-    member _.LoadHtml(html: string) =
-        rv_host_load_html (handle, utf8 html, utf8Length html) |> check "load_html"
+    member this.LoadHtml(html: string) =
+        let bytes = utf8 html
+        rv_host_load_html (this.Handle, bytes, byteLength bytes) |> check "load_html"
+        checkFrame ()
 
-    member _.ScriptsEnabled = rv_host_scripts_enabled handle
-    member _.VmEntryDisallowed = rv_host_vm_entry_disallowed handle
+    member this.ScriptsEnabled = rv_host_scripts_enabled this.Handle
+    member this.VmEntryDisallowed = rv_host_vm_entry_disallowed this.Handle
 
-    member _.Body() = new Node(rv_document_body handle)
+    member this.Body() = new Node(rv_document_body this.Handle)
 
-    member _.CreateElement(tagName: string) =
-        new Node(rv_document_create_element (handle, tagName))
+    member this.CreateElement(tagName: string) =
+        new Node(rv_document_create_element (this.Handle, tagName))
 
-    member _.CreateText(data: string) =
-        new Node(rv_document_create_text (handle, utf8 data, utf8Length data))
+    member this.CreateText(data: string) =
+        let bytes = utf8 data
+        new Node(rv_document_create_text (this.Handle, bytes, byteLength bytes))
 
     /// Serves the document's resource loads inside the native handler: <c>serve</c> maps a URL to its bytes and
     /// Content-Type, or to None to fail the load. A load whose <c>serve</c> raises fails. The loads complete during
     /// <c>CycleRunLoop</c>.
-    member _.ServeResources(serve: string -> (byte[] * string) option) =
+    member this.ServeResources(serve: string -> (byte[] * string) option) =
         let handler =
             ResourceHandler(fun _ load url ->
                 let served =
@@ -7421,15 +7486,17 @@ type Host(width: int, height: int) =
                 | None -> rv_resource_load_fail load
                 |> ignore)
 
-        rv_host_set_resource_handler (handle, Marshal.GetFunctionPointerForDelegate<_> handler, 0n)
+        rv_host_set_resource_handler (this.Handle, Marshal.GetFunctionPointerForDelegate<_> handler, 0n)
         |> check "host_set_resource_handler"
 
         resourceHandler <- handler
 
     /// Cycles the run loop for the given milliseconds, at least once.
-    member _.CycleRunLoop(milliseconds: int) =
+    member this.CycleRunLoop(milliseconds: int) =
+        this.Handle |> ignore
         let cycles = rv_run_loop_cycle milliseconds
 
+        checkFrame ()
         if cycles < 0 then
             failwith $"run_loop_cycle returned {cycles}"
 
@@ -7437,9 +7504,16 @@ type Host(width: int, height: int) =
         let w, h = this.PaintSize
         let pixels = Array.zeroCreate<byte>(w * h * 4)
 
-        rv_host_paint_rgba (handle, pixels, pixels.Length) |> check "paint_rgba"
+        rv_host_paint_rgba (this.Handle, pixels, pixels.Length) |> check "paint_rgba"
 
         pixels
 
     interface IDisposable with
-        member _.Dispose() = rv_host_destroy handle
+        member _.Dispose() =
+            ensureOwner ()
+            if not disposed then
+                disposed <- true
+                rv_host_destroy handle
+                GC.KeepAlive frameCallback
+                GC.KeepAlive resourceHandler
+                checkFrame ()
