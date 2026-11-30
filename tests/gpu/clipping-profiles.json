@@ -181,6 +181,72 @@
         ]
       },
       "shaderCaptureLogSha256": "fa1c156024858cddc0ec737f732fccb8be72d095be429b807db6767d433f7ce2"
+    },
+    {
+      "name": "mesa25.2.8-llvmpipe-llvm20.1.2-ubuntu24.04.5",
+      "profile": {
+        "version": "OpenGL ES 3.2 Mesa 25.2.8-0ubuntu0.24.04.5",
+        "renderer": "llvmpipe (LLVM 20.1.2, 256 bits)",
+        "vendor": "Mesa",
+        "subpixelBits": 8,
+        "shaderPrecision": [
+          {
+            "shader": "vertex",
+            "kind": "low",
+            "range": [
+              15,
+              15
+            ],
+            "bits": 10
+          },
+          {
+            "shader": "vertex",
+            "kind": "medium",
+            "range": [
+              15,
+              15
+            ],
+            "bits": 10
+          },
+          {
+            "shader": "vertex",
+            "kind": "high",
+            "range": [
+              127,
+              127
+            ],
+            "bits": 23
+          },
+          {
+            "shader": "fragment",
+            "kind": "low",
+            "range": [
+              15,
+              15
+            ],
+            "bits": 10
+          },
+          {
+            "shader": "fragment",
+            "kind": "medium",
+            "range": [
+              15,
+              15
+            ],
+            "bits": 10
+          },
+          {
+            "shader": "fragment",
+            "kind": "high",
+            "range": [
+              127,
+              127
+            ],
+            "bits": 23
+          }
+        ]
+      },
+      "shaderCaptureLogSha256": "fa1c156024858cddc0ec737f732fccb8be72d095be429b807db6767d433f7ce2"
     }
   ],
   "scope": "Only reviewed actual renderer/precision profiles; changed or unknown driver fails pending qualification. No package/source/release hash selects a passing image model."

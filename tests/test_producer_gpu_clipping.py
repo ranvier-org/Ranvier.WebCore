@@ -64,6 +64,10 @@ class ProducerGpuClippingTests(unittest.TestCase):
         precision = json.loads(json.dumps(actual))
         precision['shaderPrecision']['fragment']['high']['fractionBits'] = 10
         with self.assertRaises(AssertionError): gate.check_profile(precision,'win-x64')
+        for linux_row in profiles['linux']:
+            self.assertEqual(gate.check_profile(linux_row['profile'],'linux-x64'),linux_row['name'])
+        unreviewed_linux = dict(profiles['linux'][-1]['profile'],version='OpenGL ES 3.2 Mesa 25.2.8-0ubuntu0.24.04.6')
+        with self.assertRaises(AssertionError): gate.check_profile(unreviewed_linux,'linux-x64')
 
     def test_manifest_binds_current_inputs_without_a_p7_package_hash(self):
         import hashlib
