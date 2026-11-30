@@ -34,7 +34,7 @@ def nearest_rect(rect,scale):
 def expectation(scale,inputs):
     assert scale in [1.5,2]
     profile=inputs['actualProfile']
-    assert profile['version']=='OpenGL ES 3.2 Mesa 25.2.8-0ubuntu0.24.04.4'
+    assert profile['version'] in ('OpenGL ES 3.2 Mesa 25.2.8-0ubuntu0.24.04.4','OpenGL ES 3.2 Mesa 25.2.8-0ubuntu0.24.04.5')
     assert profile['renderer']=='llvmpipe (LLVM 20.1.2, 256 bits)' and profile['subpixelBits']==8
     assert inputs['localAndCiIrSha256']=='c8725b2468c0b5c87f138d0eb0cc8e171cbcd70ad8392a50f62e466f6aae8f1a'
     layout=lambda x:math.trunc(x*64)/64
