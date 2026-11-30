@@ -19,7 +19,59 @@ let private rgbAt (rgba: byte[]) width x y =
     let i = (y * width + x) * 4
     [ int rgba[i]; int rgba[i + 1]; int rgba[i + 2] ]
 
+let private callbackSafety () =
+    use host = new Host(200, 100)
+    host.LoadHtml html
+    let marker = InvalidOperationException("frame callback")
+    try
+        host.OnFrame(fun () -> raise marker)
+        failwith "dirty host did not report the frame callback failure"
+    with error when obj.ReferenceEquals(error, marker) -> ()
+    let mutable armed = false
+    host.OnFrame(fun () -> if armed then raise marker)
+    host.Update()
+    host.Paint() |> ignore
+    armed <- true
+    try
+        host.LoadHtml html
+        failwith "load did not report the registered frame callback failure"
+    with error when obj.ReferenceEquals(error, marker) -> ()
+    host.OnFrame ignore
+    host.Update()
+    host.Paint() |> ignore
+    host.SetFocused true
+    use field = host.GetElementById "field"
+    let mouse action = host.Mouse(action, 20, 20, Input.ButtonLeft, 1, 0) |> ignore
+    let verify eventType action =
+        let marker = InvalidOperationException(eventType)
+        use listener = field.Listen(eventType, false, fun _ -> raise marker)
+        try
+            action ()
+            failwith $"missing {eventType} listener failure"
+        with :? AggregateException as error ->
+            require (error.InnerExceptions.Count = 1 && obj.ReferenceEquals(error.InnerException, marker)) eventType
+        (listener :> IDisposable).Dispose()
+        action ()
+
+    verify "mousedown" (fun () -> mouse Input.MouseDown)
+    mouse Input.MouseUp
+    verify "keydown" (fun () -> host.Key(Input.KeyDown, "a", "KeyA", null, 0) |> ignore)
+    verify "wheel" (fun () -> host.Wheel(20, 20, 0.0f, 1.0f) |> ignore)
+    let mutable keyCode = None
+    use key = field.Listen("keyup", false, fun e ->
+        require (e.String Input.Data = None) "unsupported KeyboardEvent.data"
+        keyCode <- e.String Input.Code)
+    host.Key(Input.KeyUp, "a", "", null, 0) |> ignore
+    require (keyCode = Some "") "empty KeyboardEvent.code"
+
+    let data = String.replicate 150 "你"
+    let mutable observed = None
+    use input = field.Listen("input", false, fun e -> observed <- e.String Input.Data)
+    host.ImeCommit data
+    require (observed = Some data) "long UTF-8 InputEvent.data"
+
 let run (outDir: string) =
+    callbackSafety ()
     for feature in [ "resize"; "input"; "frame"; "event-details"; "cursor"; "scroll"; "ime" ] do
         require (rv_abi_has feature = 1) $"rv_abi_has {feature}"
 

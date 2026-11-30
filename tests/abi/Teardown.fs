@@ -1751,9 +1751,49 @@ let private releaseAfterDestroy (kind: string) (remove: bool) =
     else
         None
 
+let private managedDisposal () =
+    use host = new Host(32, 32)
+    host.LoadHtml html
+    use node = host.CreateText "alive"
+    let dispose (resource: IDisposable) = resource.Dispose()
+    let rejected resource =
+        try
+            dispose resource
+            false
+        with :? InvalidOperationException -> true
+
+    let mutable wrongThreadRejected = false
+    let worker = Threading.Thread(fun () -> wrongThreadRejected <- rejected node && rejected host)
+    worker.Start()
+    worker.Join()
+    if not wrongThreadRejected then failwith "off-thread disposal succeeded"
+
+    let disposed action =
+        try
+            action ()
+            failwith "disposed wrapper accepted a call"
+        with :? ObjectDisposedException -> ()
+
+    let retained = rv_node_retain node.Handle
+    try
+        let count = rv_node_ref_count retained
+        dispose node
+        dispose node
+        if rv_node_ref_count retained <> count - 1 then failwith "node release count"
+        disposed (fun () -> node.SetText "released")
+        disposed (fun () -> node.Handle |> ignore)
+    finally
+        rv_node_release retained
+    dispose host
+    dispose host
+    disposed (fun () -> host.Body() |> ignore)
+    disposed (fun () -> host.CycleRunLoop 0)
+    disposed (fun () -> host.Handle |> ignore)
+
 /// Runs each probe without a run-loop cycle before disposal, with a single cycle and with a 20 ms cycle, and writes
 /// teardown-probes.json.
 let run (outDir: string) =
+    managedDisposal ()
     let results =
         [
             for cycleBefore in [ "none"; "single"; "20 ms" ] do
